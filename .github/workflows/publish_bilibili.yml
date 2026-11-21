@@ -1,0 +1,104 @@
+name: 盘前纪要发布到B站专栏
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_key:
+        description: '指定 R2 txt key（留空则取最新盘前纪要）'
+        required: false
+        type: string
+      headed:
+        description: '使用有头浏览器（调试用，仅本地调试建议开启）'
+        type: boolean
+        default: false
+  schedule:
+    # 北京时间周一至周五 09:00（UTC 01:00），在盘前纪要生成并上传 R2 之后执行
+    - cron: '0 1 * * 1-5'
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONUNBUFFERED: "1"
+  PYTHONIOENCODING: "utf-8"
+  R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+  BILI_COOKIES_KEY: ${{ secrets.BILI_COOKIES_KEY }}
+  ARTICLE_CATEGORY_ID: ${{ secrets.ARTICLE_CATEGORY_ID }}
+  ARTICLE_TAGS: ${{ secrets.ARTICLE_TAGS }}
+  ARTICLE_AI_DECLARATION: ${{ secrets.ARTICLE_AI_DECLARATION }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 缓存 pip 依赖
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-bli-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: pip-bli-${{ runner.os }}-
+
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=5
+          sudo apt-get install -y --no-install-recommends \
+            -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=5 \
+            fonts-noto-cjk
+
+      - name: 安装 Python 依赖
+        run: |
+          pip install -r requirements.txt
+
+      - name: 安装 Playwright 浏览器
+        run: |
+          if [ ! -d "$HOME/.cache/ms-playwright" ] || [ -z "$(ls -A $HOME/.cache/ms-playwright 2>/dev/null)" ]; then
+            python -m playwright install chromium --with-deps
+          else
+            echo "Playwright browser cache hit, skipping download"
+          fi
+
+      - name: 发布到B站专栏
+        shell: bash
+        env:
+          FILE_KEY: ${{ github.event.inputs.file_key }}
+          HEADED: ${{ github.event.inputs.headed }}
+        run: |
+          cmd=(
+            "python" "-u" "src/main.py"
+            "--work-dir" "./bili_work"
+          )
+          if [ -n "$FILE_KEY" ]; then
+            cmd+=("--file-key" "$FILE_KEY")
+          fi
+          if [ "$HEADED" = "true" ]; then
+            cmd+=("--headed")
+          fi
+          echo "Running: ${cmd[*]}"
+          "${cmd[@]}"
+          exit_code=$?
+          if [ $exit_code -ne 0 ]; then
+            echo "::error::B站专栏发布失败，退出码 $exit_code"
+            exit $exit_code
+          fi
+
+      - name: 上传截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bilibili-screenshots
+          path: bili_work/*.png
+          retention-days: 7
+          if-no-files-found: warn
