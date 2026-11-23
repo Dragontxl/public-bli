@@ -2,19 +2,26 @@
 
 复用 pexel-remotion 项目的登录/Cookie 方案：B 站 Cookie（含 SESSDATA、bili_jct）
 由本地扫码脚本导出并存入 R2，本脚本在 CI 中从 R2 下载 Cookie，用 Playwright
-无头浏览器打开专栏投稿页，自动填写标题、正文、分类、标签并发布。
+无头浏览器打开专栏投稿页，自动填写标题、正文、AI 声明并发布。
 
 投稿页面：https://member.bilibili.com/platform/upload/text/new-edit
+
+⚠️ 页面结构（2026-11 实测）：
+- 正文编辑器是 TipTap/ProseMirror，位于 read-editor iframe 内：
+  - 标题：iframe 内 textarea.title-input__inner（placeholder「请输入标题」）
+  - 正文：iframe 内 div.tiptap.ProseMirror[contenteditable="true"]
+  - AI 声明：iframe 内「发布设置」面板中的 AI辅助创作声明 checkbox
+  - 发布/保存为草稿按钮：iframe 底部 button.vui_button
+- 新编辑器已移除「分类」「标签」字段（仅保留「话题」「文集」），故分类/标签步骤已废弃。
 
 流程：
 1. 从 R2 下载最新盘前纪要 txt 与 B 站 Cookie
 2. 解析 txt：首行为标题，正文转富文本 HTML
 3. 启动无头浏览器，注入 Cookie，打开专栏投稿页
-4. 检测登录态、关闭弹窗
-5. 填写标题、正文（Quill 富文本编辑器）、分类、标签
-6. 选择 AI 创作声明
-7. 点击发布，等待文章创建成功，从接口响应/页面获取文章 cvid
-8. 输出发布结果
+4. 切换进 read-editor iframe
+5. 填写标题、正文（TipTap 粘贴 HTML）、AI 创作声明
+6. 点击发布，等待文章创建成功，从接口响应/创作中心接口获取文章 cvid
+7. 输出发布结果
 
 用法（CI 调用）：
     python -m src.bilibili_article_uploader \
@@ -94,7 +101,14 @@ def _escape(text: str) -> str:
 # ── Playwright 专栏投稿 ─────────────────────────────────────────────────
 
 class BilibiliArticleUploader:
-    """B站专栏文章无头投稿器（Playwright 实现）"""
+    """B站专栏文章无头投稿器（Playwright 实现）
+
+    适配新版专栏编辑器：TipTap/ProseMirror，位于 read-editor iframe 内。
+    """
+
+    # TipTap 编辑器选择器（iframe 内）
+    EDITOR_SEL = 'div.tiptap.ProseMirror[contenteditable="true"]'
+    TITLE_SEL = "textarea.title-input__inner"
 
     def __init__(
         self,
@@ -119,6 +133,7 @@ class BilibiliArticleUploader:
         self.browser = None
         self.context = None
         self.page = None
+        self.frame = None  # read-editor iframe
         self.article_cvid = None
         self._submit_api_responses = []
 
@@ -130,8 +145,10 @@ class BilibiliArticleUploader:
             self._navigate()
             self._check_login()
             self._close_notification()
+            self._switch_to_editor_frame()
             self._fill_title()
             self._fill_content()
+            # 新版编辑器已移除「分类」「标签」，保留调用以兼容（内部为 no-op 提示）
             self._select_category()
             self._fill_tags()
             if self.ai_declaration:
@@ -173,13 +190,14 @@ class BilibiliArticleUploader:
         self.context = self.browser.new_context(
             viewport={"width": 1920, "height": 1080},
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            permissions=["clipboard-read", "clipboard-write"],
         )
         self.page = self.context.new_page()
         # 反检测：隐藏 navigator.webdriver
         self.page.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
         )
-        # 监听投稿接口响应，直接拿文章 cvid
+        # 监听投稿接口响应，直接拿文章 cvid（page 会捕获 iframe 内的响应）
         self.page.on("response", self._on_submit_response)
         print("  🚀 浏览器已启动")
 
@@ -194,6 +212,10 @@ class BilibiliArticleUploader:
             elif "/platform/upload/text" in url and response.request.method == "POST":
                 self._submit_api_responses.append(response)
                 print(f"  📡 捕获专栏投稿接口响应: {response.status} {url[:100]}")
+            # 实测：新版编辑器发布走动态 opus 接口，dyn_rid 即文章 cvid
+            elif "/x/dynamic/feed/create/opus" in url and response.request.method == "POST":
+                self._submit_api_responses.append(response)
+                print(f"  📡 捕获专栏投稿接口响应（opus）: {response.status} {url[:80]}")
         except Exception:
             pass
 
@@ -264,28 +286,51 @@ class BilibiliArticleUploader:
                 continue
         self._take_screenshot("03_after_close_notification_none")
 
+    # ---- 进入编辑器 iframe ----
+    def _switch_to_editor_frame(self):
+        """找到并进入 read-editor iframe，等待编辑器就绪"""
+        print("  🔍 查找 read-editor iframe...")
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            for fr in self.page.frames:
+                if "read-editor" in fr.url:
+                    self.frame = fr
+                    # 等待编辑器真正渲染
+                    try:
+                        self.frame.wait_for_selector(
+                            self.EDITOR_SEL, timeout=15000, state="attached"
+                        )
+                        self.frame.wait_for_timeout(1500)
+                        print(f"  ✅ 已进入编辑器 iframe: {fr.url[:80]}")
+                        self._take_screenshot("03b_editor_frame", full_page=True)
+                        return
+                    except Exception:
+                        time.sleep(1)
+            time.sleep(1)
+        raise RuntimeError("未找到专栏编辑器 iframe（read-editor）")
+
     # ---- 填写标题 ----
     def _fill_title(self):
-        """填写标题"""
+        """填写标题（iframe 内 textarea.title-input__inner）"""
         print(f"  ✏️ 填写标题: {self.title}")
         self._take_screenshot("04_before_fill_title", full_page=True)
         for attempt in range(5):
             try:
-                # 专栏标题输入框 placeholder 通常含「标题」
-                title_input = self.page.query_selector('input[placeholder*="标题"]')
-                if not title_input:
-                    title_input = self.page.query_selector('input[type="text"]')
-                if not title_input:
-                    time.sleep(2)
-                    continue
+                title_input = self.frame.locator(self.TITLE_SEL)
+                title_input.wait_for(state="visible", timeout=5000)
                 title_input.fill(self.title)
-                self.page.evaluate("""() => {
-                    const el = document.querySelector('input[placeholder*="标题"]') || document.querySelector('input[type="text"]');
+                # 触发 input/change 事件（框架受控组件）
+                self.frame.evaluate("""() => {
+                    const el = document.querySelector('textarea.title-input__inner');
                     if (el) {
                         el.dispatchEvent(new Event('input', { bubbles: true }));
                         el.dispatchEvent(new Event('change', { bubbles: true }));
                     }
                 }""")
+                self.frame.wait_for_timeout(300)
+                actual = title_input.input_value()
+                if actual != self.title:
+                    print(f"  ⚠️ 标题校验不符: 实际「{actual[:30]}」")
                 print(f"  ✅ 标题已填写: {self.title[:40]}")
                 self._take_screenshot("04_after_fill_title", full_page=True)
                 return
@@ -295,336 +340,156 @@ class BilibiliArticleUploader:
                     continue
                 raise
 
-    # ---- 填写正文（富文本编辑器） ----
+    # ---- 填写正文（TipTap/ProseMirror） ----
     def _fill_content(self):
-        """填写正文（Quill 富文本编辑器优先，兜底 textarea）
-
-        专栏投稿页正文是富文本编辑器。优先用 JS 直接设置 innerHTML + 派发 input
-        事件（Quill 监听 input 同步内容），对长文本高效；验证未通过则 keyboard.type。
-        """
+        """填写正文：向 TipTap/ProseMirror 粘贴 HTML（模拟剪贴板 paste 事件）"""
         print(f"  📝 填写正文（{len(self.content_html)} 字符）...")
         self._take_screenshot("05_before_fill_content", full_page=True)
 
         for attempt in range(3):
             try:
-                # 优先 Quill 编辑器
-                editor_info = self.page.evaluate("""() => {
-                    var sel = '.ql-editor[contenteditable="true"]';
-                    var el = document.querySelector(sel);
-                    if (!el) {
-                        sel = '.ql-editor';
-                        el = document.querySelector(sel);
-                    }
-                    if (!el) return JSON.stringify({found: false});
-                    el.scrollIntoView({block: 'center'});
+                editor = self.frame.locator(self.EDITOR_SEL)
+                editor.wait_for(state="visible", timeout=5000)
+                editor.click()
+                self.frame.wait_for_timeout(300)
+
+                result = self.frame.evaluate("""(html) => {
+                    const el = document.querySelector('div.tiptap.ProseMirror[contenteditable="true"]');
+                    if (!el) return 'NO_EDITOR';
                     el.focus();
-                    el.innerHTML = '';
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    return JSON.stringify({found: true, sel: sel});
+                    const dt = new DataTransfer();
+                    dt.setData('text/html', html);
+                    dt.setData('text/plain', html.replace(/<[^>]+>/g, ''));
+                    el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
+                    return 'DISPATCHED';
+                }""", self.content_html)
+                print(f"  📋 正文粘贴结果: {result}")
+                self.frame.wait_for_timeout(1200)
+
+                # 验证写入
+                body_text = self.frame.evaluate("""() => {
+                    const el = document.querySelector('div.tiptap.ProseMirror[contenteditable="true"]');
+                    return el ? (el.innerText || '') : '';
                 }""")
-                import json as _json
-                editor_found = _json.loads(editor_info)
-
-                if editor_found.get("found"):
-                    # JS 直接赋值 HTML + input 事件
-                    res = self.page.evaluate("""(html) => {
-                        var el = document.querySelector('.ql-editor[contenteditable="true"]');
-                        if (!el) el = document.querySelector('.ql-editor');
-                        if (!el) return 'NO_EDITOR';
-                        el.focus();
-                        el.innerHTML = html;
-                        el.dispatchEvent(new Event('input', { bubbles: true }));
-                        el.dispatchEvent(new Event('change', { bubbles: true }));
-                        return 'OK:' + (el.innerText || '').length;
-                    }""", self.content_html)
-                    print(f"  📋 正文 JS 赋值结果: {res}")
-
-                    # 验证是否成功写入
-                    verify = self.page.evaluate("""() => {
-                        var el = document.querySelector('.ql-editor[contenteditable="true"]');
-                        if (!el) el = document.querySelector('.ql-editor');
-                        if (!el) return '';
-                        return (el.innerText || '').slice(0, 20);
-                    }""")
-                    if verify and self.content_html.strip()[:10].replace("<", "").replace(">", "").replace("/", "").strip() in verify.replace("\n", "").replace(" ", ""):
-                        print(f"  ✅ 正文已填写（{len(self.content_html)} 字符）")
-                        self._take_screenshot("05_after_fill_content", full_page=True)
-                        return
-                    # JS 赋值验证未通过，尝试 keyboard.type 兜底（截取前若干字符避免过慢）
-                    print("  ⚠️ JS 赋值验证未通过，尝试 keyboard.type 兜底...")
-                    editor = self.page.query_selector('.ql-editor[contenteditable="true"]') or self.page.query_selector('.ql-editor')
-                    if editor:
-                        editor.click()
-                        # 清空后逐段输入
-                        plain = re.sub(r"<[^>]+>", "", self.content_html)
-                        plain = re.sub(r"\n{2,}", "\n", plain)
-                        self.page.keyboard.type(plain, delay=5)
-                        time.sleep(1)
-                        print(f"  ✅ 正文已填写（keyboard.type，{len(plain)} 字）")
-                        self._take_screenshot("05_after_fill_content_kb", full_page=True)
-                        return
-                else:
-                    # 兜底：找 textarea
-                    textarea = self.page.query_selector('textarea')
-                    if textarea:
-                        textarea.fill(re.sub(r"<[^>]+>", "", self.content_html))
-                        print(f"  ✅ 正文已填写（textarea）")
-                        self._take_screenshot("05_after_fill_content_textarea", full_page=True)
-                        return
-
+                plain = re.sub(r"<[^>]+>", " ", self.content_html)
+                plain = re.sub(r"\s+", "", plain)
+                got = re.sub(r"\s+", "", body_text or "")
+                if plain[:20] and plain[:20] in got:
+                    print(f"  ✅ 正文已填写（{len(self.content_html)} 字符）")
+                    self._take_screenshot("05_after_fill_content", full_page=True)
+                    return
+                print(f"  ⚠️ 正文校验未完全匹配，尝试重填（got={got[:30]}...）")
                 if attempt < 2:
                     time.sleep(2)
                     continue
-                print("  ⚠️ 正文填写失败，继续")
             except Exception as e:
                 print(f"  ⚠️ 正文填写异常: {e}")
                 if attempt < 2:
                     time.sleep(2)
                     continue
-                print("  ⚠️ 正文填写失败，继续")
+        print("  ⚠️ 正文填写完成（未严格校验通过，继续发布流程）")
 
-    # ---- 选择分类 ----
+    # ---- 选择分类（新版已移除，保留兼容） ----
     def _select_category(self):
-        """选择文章分类（分区）
+        """新版专栏编辑器已移除「分类」字段，此方法保留为 no-op 兼容。"""
+        print("  📂 分类：新版编辑器已移除该字段，跳过")
+        return
 
-        专栏分类选择器通常是下拉框，通过文本匹配或分区 ID 选择。
-        这里尝试点击分类下拉，按分类名/ID 匹配。
-        """
-        print(f"  📂 选择分类: {self.category_id}")
-        self._take_screenshot("06_before_category", full_page=True)
-
-        # 滚动到分类区域
-        self.page.evaluate("""() => {
-            var els = document.evaluate('//*[contains(text(),"分类")]', document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
-            var el = els.singleNodeValue;
-            if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
-        }""")
-        time.sleep(1)
-
-        # 尝试点击分类下拉框
-        res = self.page.evaluate("""() => {
-            var input = document.querySelector('input[placeholder*="分类"]')
-                     || document.querySelector('input.bcc-select-input-inner');
-            if (!input) return 'NO_INPUT';
-            input.click();
-            input.focus();
-            return 'CLICKED';
-        }""")
-        print(f"  📋 分类下拉框: {res}")
-        time.sleep(1)
-
-        # 选择分类：先尝试按 ID 匹配，再按常见分类名匹配
-        category_names = ["资讯", "财经", "科技"]
-        res2 = self.page.evaluate("""(catId, catNames) => {
-            var spans = document.querySelectorAll('span, div, p, li, a');
-            // 优先按 ID
-            for (var i = 0; i < spans.length; i++) {
-                var t = (spans[i].textContent || '').trim();
-                if (t === catId || t === catId + '.') {
-                    spans[i].click();
-                    return 'SELECTED_ID:' + t;
-                }
-            }
-            // 按名称
-            for (var n of catNames) {
-                for (var i = 0; i < spans.length; i++) {
-                    var t = (spans[i].textContent || '').trim();
-                    if (t === n || t === n + '·' || t.indexOf(n) !== -1 && t.length < 10) {
-                        spans[i].click();
-                        return 'SELECTED:' + t;
-                    }
-                }
-            }
-            return 'NOT_FOUND';
-        }""", self.category_id, category_names)
-        print(f"  ✅ 分类选择: {res2}")
-        time.sleep(1)
-        self._take_screenshot("06_after_category", full_page=True)
-        if res2 == "NOT_FOUND":
-            print("  ⚠️ 未找到分类选项，跳过（使用默认分类）")
-
-    # ---- 填写标签 ----
+    # ---- 填写标签（新版已移除，保留兼容） ----
     def _fill_tags(self):
-        """填写标签（逐个输入后按 Enter）"""
-        print(f"  🏷️ 填写标签（{len(self.tags)} 个）: {', '.join(self.tags)}")
-        self._take_screenshot("07_before_fill_tags", full_page=True)
-        for attempt in range(3):
-            try:
-                for tag in self.tags:
-                    tag_input = None
-                    for sel in [
-                        'input[placeholder*="标签"]',
-                        'input[placeholder*="回车键"]',
-                        'input[placeholder*="Enter"]',
-                    ]:
-                        tag_input = self.page.query_selector(sel)
-                        if tag_input:
-                            break
-                    if not tag_input:
-                        time.sleep(2)
-                        tag_input = self.page.query_selector('input[placeholder*="标签"]')
-                        if not tag_input:
-                            print("  ⚠️ 未找到标签输入框，跳过标签")
-                            return
-                    tag_input.fill(tag)
-                    tag_input.press("Enter")
-                    time.sleep(0.5)
-                print(f"  ✅ 标签已填写: {', '.join(self.tags)}")
-                self._take_screenshot("07_after_fill_tags", full_page=True)
-                return
-            except Exception:
-                if attempt < 2:
-                    time.sleep(2)
-                    continue
-                print("  ⚠️ 标签填写失败，跳过")
+        """新版专栏编辑器已移除「标签」字段（仅保留话题/文集），此方法保留为 no-op 兼容。"""
+        print(f"  🏷️ 标签：新版编辑器已移除该字段，跳过（配置: {', '.join(self.tags)}）")
+        return
 
     # ---- AI 创作声明 ----
     def _select_ai_declaration(self):
-        """选择创作声明：点击下拉框→选「含AI生成内容」"""
-        print("  🤖 选择 AI 创作声明...")
+        """勾选「AI辅助创作声明」checkbox（位于「发布设置」面板内）"""
+        print("  🤖 勾选 AI辅助创作声明...")
         self._take_screenshot("08_before_ai_declaration", full_page=True)
-        self.page.evaluate("""() => {
-            var els = document.evaluate('//*[contains(text(),"创作声明")]', document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
-            var el = els.singleNodeValue;
-            if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
-        }""")
-        time.sleep(1)
+        for attempt in range(3):
+            try:
+                # 打开发布设置面板
+                settings_btn = self.frame.locator("button.settings-button")
+                if settings_btn.count() > 0:
+                    settings_btn.first.click()
+                    self.frame.wait_for_timeout(1200)
 
-        res = self.page.evaluate("""() => {
-            var input = document.querySelector('input.bcc-select-input-inner[placeholder*="创作声明"]')
-                     || document.querySelector('input[placeholder*="创作声明"]');
-            if (!input) return 'NO_INPUT';
-            input.click();
-            input.focus();
-            return 'CLICKED';
-        }""")
-        print(f"  📋 AI声明下拉框: {res}")
-        time.sleep(1)
+                # 点击 AI辅助创作声明 checkbox
+                result = self.frame.evaluate("""() => {
+                    const labels = document.querySelectorAll('.vui_checkbox--label, .vui_checkbox');
+                    for (const l of labels) {
+                        const t = (l.textContent || '').trim();
+                        if (t.includes('AI辅助创作')) {
+                            const box = l.closest('.vui_checkbox') || l;
+                            box.click();
+                            return 'CLICKED';
+                        }
+                    }
+                    return 'NOT_FOUND';
+                }""")
+                self.frame.wait_for_timeout(800)
 
-        res2 = self.page.evaluate("""() => {
-            var spans = document.querySelectorAll('span');
-            for (var i = 0; i < spans.length; i++) {
-                if (spans[i].textContent && spans[i].textContent.indexOf('含AI生成内容') !== -1) {
-                    spans[i].click();
-                    return 'SELECTED';
-                }
-            }
-            return 'NOT_FOUND';
-        }""")
-        print(f"  ✅ AI声明选择: {res2}")
-        time.sleep(1)
-        self._take_screenshot("08_after_ai_declaration", full_page=True)
-        if res2 != "SELECTED":
-            print("  ⚠️ 未找到 AI 声明选项，跳过")
+                # 验证勾选
+                checked = self.frame.evaluate("""() => {
+                    const labels = document.querySelectorAll('.vui_checkbox--label, .vui_checkbox');
+                    for (const l of labels) {
+                        const t = (l.textContent || '').trim();
+                        if (t.includes('AI辅助创作')) {
+                            const input = l.querySelector('input[type="checkbox"]');
+                            return input ? input.checked : null;
+                        }
+                    }
+                    return null;
+                }""")
+                if result == "CLICKED" and checked:
+                    print("  ✅ AI辅助创作声明已勾选")
+                    self._take_screenshot("08_after_ai_declaration", full_page=True)
+                    return
+                print(f"  ⚠️ AI声明勾选结果: {result}, 状态: {checked}，重试...")
+                if attempt < 2:
+                    time.sleep(2)
+                    continue
+            except Exception as e:
+                print(f"  ⚠️ AI声明异常: {e}")
+                if attempt < 2:
+                    time.sleep(2)
+                    continue
+        print("  ⚠️ AI声明勾选未成功，继续")
 
     # ---- 提交发布 ----
     def _submit(self):
-        """点击发布按钮提交
-
-        专栏发布按钮文本可能是「发布」「投稿」「提交」。
-        点击后处理确认弹窗，等待文章创建。
-        """
+        """点击发布按钮提交"""
         print("  📤 提交发布...")
         self._take_screenshot("09_before_submit", full_page=True)
-        # 先关闭可能存在的弹窗
-        self._handle_confirm_dialog()
-        time.sleep(1)
 
-        # 找发布按钮：支持「发布」「投稿」「提交」
-        btn_info_raw = self.page.evaluate("""() => {
-            var keywords = ['发布', '投稿', '提交'];
-            var candidates = document.querySelectorAll('button, .bcc-button, [class*="btn"], [class*="submit"], span, div, a');
-            var best = null;
-            for (var kw of keywords) {
-                for (var el of candidates) {
-                    var t = (el.textContent || '').trim();
-                    if (t === kw && el.offsetParent !== null && el.offsetWidth > 0 && el.offsetHeight > 0) {
-                        best = el; break;
-                    }
-                }
-                if (best) break;
-            }
-            if (!best) {
-                for (var el of candidates) {
-                    var t = (el.textContent || '').trim();
-                    for (var kw of keywords) {
-                        if (t.indexOf(kw) !== -1 && t.length < 10 && el.offsetParent !== null && el.offsetWidth > 0) {
-                            best = el; break;
-                        }
-                    }
-                    if (best) break;
-                }
-            }
-            if (!best) return JSON.stringify({status: 'NOT_FOUND'});
-            best.scrollIntoView({block: 'center', inline: 'center'});
-            var rect = best.getBoundingClientRect();
-            var disabled = best.disabled || best.classList.contains('disabled') || best.getAttribute('disabled') !== null;
-            return JSON.stringify({
-                status: 'FOUND',
-                text: best.textContent.trim().substring(0, 20),
-                disabled: disabled,
-                x: rect.x + rect.width / 2,
-                y: rect.y + rect.height / 2,
-                vh: window.innerHeight
-            });
-        }""")
-        import json as _json
-        submit_info = _json.loads(btn_info_raw) if btn_info_raw else {"status": "NOT_FOUND"}
-        print(f"  📍 发布按钮信息: {submit_info}")
+        # 确保设置面板不遮挡：尝试点击「回到顶部」收起面板
+        try:
+            back_btn = self.frame.locator("button:has-text('回到顶部')")
+            if back_btn.count() > 0 and back_btn.first.is_visible():
+                back_btn.first.click()
+                self.frame.wait_for_timeout(800)
+        except Exception:
+            pass
 
-        if submit_info.get("status") != "FOUND":
-            raise RuntimeError("未找到发布按钮")
-        if submit_info.get("disabled"):
-            form_errors = self._check_form_errors()
-            raise RuntimeError(f"发布按钮禁用: {form_errors or '表单可能未填完整'}")
-
-        time.sleep(1)
-
-        # 优先 element.click()
-        clicked = False
-        for kw in ["发布", "投稿", "提交"]:
+        # 找发布按钮（蓝色）
+        publish_btn = self.frame.locator("button.vui_button--blue:has-text('发布')")
+        for attempt in range(5):
             try:
-                btn = self.page.query_selector(f'button:has-text("{kw}")')
-                if btn:
-                    btn.click(timeout=10000)
-                    clicked = True
-                    print(f"  🖱️ 发布按钮已点击（element.click）: {kw}")
+                if publish_btn.count() > 0 and publish_btn.first.is_visible():
+                    publish_btn.first.click(timeout=10000)
+                    print("  🖱️ 发布按钮已点击")
                     break
             except Exception as e:
-                print(f"  ⚠️ element.click 失败（{kw}）: {e}，改用坐标点击")
+                if attempt < 4:
+                    time.sleep(2)
+                    continue
+                raise
 
-        if not clicked:
-            pos_raw = self.page.evaluate("""() => {
-                var keywords = ['发布', '投稿', '提交'];
-                var candidates = document.querySelectorAll('button, [class*="btn"], span, div, a');
-                for (var el of candidates) {
-                    var t = (el.textContent || '').trim();
-                    for (var kw of keywords) {
-                        if (t === kw && el.offsetParent !== null && el.offsetWidth > 0) {
-                            el.scrollIntoView({block: 'center', inline: 'center'});
-                            var r = el.getBoundingClientRect();
-                            return JSON.stringify({x: r.x + r.width/2, y: r.y + r.height/2, vh: window.innerHeight});
-                        }
-                    }
-                }
-                return JSON.stringify({status: 'NOT_FOUND'});
-            }""")
-            pos = _json.loads(pos_raw)
-            if pos.get("status") == "NOT_FOUND":
-                raise RuntimeError("滚动后仍未找到发布按钮")
-            print(f"  📍 点击坐标: ({pos['x']:.0f}, {pos['y']:.0f})，视口高 {pos['vh']}")
-            if pos["y"] > pos["vh"] or pos["y"] < 0:
-                raise RuntimeError(f"发布按钮仍在视口外（y={pos['y']:.0f}, vh={pos['vh']}）")
-            self.page.mouse.move(pos["x"], pos["y"])
-            time.sleep(0.3)
-            self.page.mouse.click(pos["x"], pos["y"])
-            print("  🖱️ 发布按钮已点击（坐标点击）")
-
-        # 等弹窗出现
+        # 等确认弹窗
         time.sleep(5)
         self._take_screenshot("09_after_submit_click", full_page=True)
 
-        # 处理确认弹窗
+        # 处理确认弹窗（可能是「确认发布」）
         print("  🔍 处理确认弹窗...")
         self._retry_handle_dialog(3)
         time.sleep(5)
@@ -632,39 +497,35 @@ class BilibiliArticleUploader:
 
     # ---- 弹窗处理 ----
     def _handle_confirm_dialog(self):
-        """处理提示弹窗（JS 检测 .bcc-dialog，优先关闭类按钮，用原生鼠标点击）"""
+        """处理提示弹窗（在 iframe 与主页面都检测）
+
+        成功弹窗（含「提交成功」「发布成功」）不点击，直接返回 True 表示已完成；
+        其他确认/关闭弹窗按需点击。
+        """
         try:
-            info = self.page.evaluate("""() => {
-                var dialogs = document.querySelectorAll('.bcc-dialog, [class*="dialog-body"], [class*="modal-body"]');
-                var dialog = null;
-                for (var d of dialogs) {
-                    if (d.offsetParent !== null) { dialog = d; break; }
-                }
-                if (!dialog) {
-                    var wraps = document.querySelectorAll('.bcc-dialog__wrap, [class*="dialog-wrap"]');
-                    for (var w of wraps) {
-                        if (w.offsetParent !== null || getComputedStyle(w).display !== 'none') { dialog = w; break; }
+            if self.frame:
+                info = self.frame.evaluate("""() => {
+                    var dialogs = document.querySelectorAll('.vui_dialog, [class*="dialog"], [class*="modal"]');
+                    var dialog = null;
+                    for (var d of dialogs) {
+                        if (d.offsetParent !== null && d.offsetWidth > 0) { dialog = d; break; }
                     }
-                }
-                if (!dialog) return JSON.stringify({status: 'NO_DIALOG'});
-                var btns = dialog.querySelectorAll('button, .bcc-button, [class*="btn"], span[class*="submit"], a');
-                var visibleBtns = [];
-                for (var b of btns) {
-                    if (b.offsetParent !== null && b.offsetWidth > 0 && b.offsetHeight > 0) {
-                        visibleBtns.push(b);
+                    if (!dialog) return JSON.stringify({status: 'NO_DIALOG'});
+                    var dialogText = dialog.textContent.trim().substring(0, 200);
+                    // 成功弹窗：不点「点击查看」，仅记录成功
+                    if (dialogText.indexOf('提交成功') !== -1 || dialogText.indexOf('发布成功') !== -1) {
+                        return JSON.stringify({status: 'SUCCESS', dialogText: dialogText});
                     }
-                }
-                var closeKeywords = ['暂不设置', '稍后再说', '以后再说', '我知道了', '知道了', '关闭', '取消', '跳过', '暂不', '不用了'];
-                var targetBtn = null;
-                for (var b of visibleBtns) {
-                    var t = (b.textContent || '').trim();
-                    for (var kw of closeKeywords) {
-                        if (t.indexOf(kw) !== -1) { targetBtn = b; break; }
+                    var btns = dialog.querySelectorAll('button, [class*="btn"], a');
+                    var visibleBtns = [];
+                    for (var b of btns) {
+                        if (b.offsetParent !== null && b.offsetWidth > 0 && b.offsetHeight > 0) {
+                            visibleBtns.push(b);
+                        }
                     }
-                    if (targetBtn) break;
-                }
-                if (!targetBtn) {
-                    var confirmKeywords = ['确认', '确定', '是', '投稿', '同意', '继续', '好的', '完成', '发布', '去试试', '立即体验'];
+                    var confirmKeywords = ['确认发布', '确定', '确认', '发布', '继续'];
+                    var closeKeywords = ['取消', '暂不', '关闭', '知道了'];
+                    var targetBtn = null;
                     for (var b of visibleBtns) {
                         var t = (b.textContent || '').trim();
                         for (var kw of confirmKeywords) {
@@ -672,126 +533,70 @@ class BilibiliArticleUploader:
                         }
                         if (targetBtn) break;
                     }
-                }
-                if (!targetBtn && visibleBtns.length === 1) { targetBtn = visibleBtns[0]; }
-                if (!targetBtn && visibleBtns.length > 0) { targetBtn = visibleBtns[visibleBtns.length - 1]; }
-                if (!targetBtn) return JSON.stringify({status: 'NO_DIALOG', reason: 'no_visible_btns'});
-                targetBtn.scrollIntoView({block: 'center'});
-                var rect = targetBtn.getBoundingClientRect();
-                return JSON.stringify({
-                    status: 'FOUND',
-                    text: targetBtn.textContent.trim().substring(0, 30),
-                    x: rect.x + rect.width / 2,
-                    y: rect.y + rect.height / 2,
-                    dialogText: dialog.textContent.trim().substring(0, 200)
-                });
-            }""")
-            if not info or "NO_DIALOG" in info:
-                return
-
-            import json as _json
-            btn = _json.loads(info)
-            print(f"  💬 检测到弹窗: {btn.get('dialogText', '')[:60]} | 按钮: {btn.get('text', '')}")
-            self.page.mouse.move(btn["x"], btn["y"])
-            time.sleep(0.2)
-            self.page.mouse.click(btn["x"], btn["y"])
-            print("  ✅ 弹窗按钮已点击")
-            time.sleep(1)
+                    if (!targetBtn) {
+                        for (var b of visibleBtns) {
+                            var t = (b.textContent || '').trim();
+                            for (var kw of closeKeywords) {
+                                if (t.indexOf(kw) !== -1) { targetBtn = b; break; }
+                            }
+                            if (targetBtn) break;
+                        }
+                    }
+                    if (!targetBtn && visibleBtns.length === 1) { targetBtn = visibleBtns[0]; }
+                    if (!targetBtn) return JSON.stringify({status: 'NO_DIALOG'});
+                    targetBtn.scrollIntoView({block: 'center'});
+                    var rect = targetBtn.getBoundingClientRect();
+                    return JSON.stringify({
+                        status: 'FOUND', text: targetBtn.textContent.trim().substring(0, 30),
+                        x: rect.x + rect.width / 2, y: rect.y + rect.height / 2,
+                        dialogText: dialogText
+                    });
+                }""")
+                import json as _json
+                btn = _json.loads(info)
+                if btn.get("status") == "SUCCESS":
+                    print(f"  ✅ 检测到成功弹窗: {btn.get('dialogText', '')[:60]}")
+                    return True
+                if btn.get("status") == "FOUND":
+                    print(f"  💬 检测到弹窗: {btn.get('dialogText', '')[:60]} | 按钮: {btn.get('text', '')}")
+                    self.frame.mouse.move(btn["x"], btn["y"])
+                    self.frame.mouse.click(btn["x"], btn["y"])
+                    print("  ✅ 弹窗按钮已点击")
+                    return True
         except Exception:
             pass
+        return False
 
     def _retry_handle_dialog(self, max_retries):
         """重试处理确认弹窗（弹窗可能延迟出现）"""
         for attempt in range(max_retries):
-            info = self.page.evaluate("""() => {
-                var dialogs = document.querySelectorAll('.bcc-dialog, [class*="dialog-body"], [class*="modal-body"]');
-                var dialog = null;
-                for (var d of dialogs) {
-                    if (d.offsetParent !== null) { dialog = d; break; }
-                }
-                if (!dialog) {
-                    var wraps = document.querySelectorAll('.bcc-dialog__wrap, [class*="dialog-wrap"]');
-                    for (var w of wraps) {
-                        if (w.offsetParent !== null || getComputedStyle(w).display !== 'none') { dialog = w; break; }
-                    }
-                }
-                if (!dialog) return JSON.stringify({status: 'NO_DIALOG'});
-                var btns = dialog.querySelectorAll('button, .bcc-button, [class*="btn"], span[class*="submit"], a');
-                var visibleBtns = [];
-                for (var b of btns) {
-                    if (b.offsetParent !== null && b.offsetWidth > 0 && b.offsetHeight > 0) {
-                        visibleBtns.push(b);
-                    }
-                }
-                var closeKeywords = ['暂不设置', '稍后再说', '以后再说', '我知道了', '知道了', '关闭', '取消', '跳过', '暂不', '不用了'];
-                var confirmKeywords = ['确认', '确定', '是', '投稿', '同意', '继续', '好的', '完成', '发布', '去试试', '立即体验'];
-                var targetBtn = null;
-                for (var b of visibleBtns) {
-                    var t = (b.textContent || '').trim();
-                    for (var kw of closeKeywords) {
-                        if (t.indexOf(kw) !== -1) { targetBtn = b; break; }
-                    }
-                    if (targetBtn) break;
-                }
-                if (!targetBtn) {
-                    for (var b of visibleBtns) {
-                        var t = (b.textContent || '').trim();
-                        for (var kw of confirmKeywords) {
-                            if (t.indexOf(kw) !== -1) { targetBtn = b; break; }
-                        }
-                        if (targetBtn) break;
-                    }
-                }
-                if (!targetBtn && visibleBtns.length === 1) { targetBtn = visibleBtns[0]; }
-                if (!targetBtn && visibleBtns.length > 0) { targetBtn = visibleBtns[visibleBtns.length - 1]; }
-                if (!targetBtn) return JSON.stringify({status: 'NO_DIALOG', reason: 'no_visible_btns'});
-                targetBtn.scrollIntoView({block: 'center'});
-                var rect = targetBtn.getBoundingClientRect();
-                return JSON.stringify({
-                    status: 'FOUND',
-                    text: targetBtn.textContent.trim().substring(0, 30),
-                    x: rect.x + rect.width / 2,
-                    y: rect.y + rect.height / 2,
-                    dialogText: dialog.textContent.trim().substring(0, 200)
-                });
-            }""")
-            import json as _json
-            btn = _json.loads(info)
-            if btn.get("status") != "FOUND":
-                if attempt < max_retries - 1:
-                    time.sleep(2)
-                continue
-            print(f"  💬 检测到弹窗: {btn.get('dialogText', '')[:60]} | 按钮: {btn.get('text', '')}")
-            self.page.mouse.move(btn["x"], btn["y"])
-            time.sleep(0.2)
-            self.page.mouse.click(btn["x"], btn["y"])
-            print("  ✅ 弹窗按钮已点击")
+            if self._handle_confirm_dialog():
+                time.sleep(2)
+                return
             time.sleep(2)
-            return
 
     def _check_form_errors(self):
-        """检查表单是否有未填项或验证错误"""
+        """检查表单是否有未填项或验证错误（iframe 内）"""
         try:
-            errors = self.page.evaluate("""() => {
+            errors = self.frame.evaluate("""() => {
                 var errors = [];
                 var requiredSelectors = [
-                    'input.bcc-input-inner--error',
-                    '.bcc-tips--error',
-                    '[class*="error-input"]',
-                    '[class*="error-tips"]',
+                    '[class*="error"]',
+                    '.vui_tips--error',
                 ];
                 for (var sel of requiredSelectors) {
                     var els = document.querySelectorAll(sel);
                     for (var el of els) {
                         if (el.offsetParent !== null) {
-                            errors.push(sel + ' 字段有验证错误');
+                            var t = (el.textContent || '').trim();
+                            if (t && t.length < 100) errors.push(t);
                         }
                     }
                 }
-                var titleInput = document.querySelector('input[placeholder*="标题"]');
-                if (titleInput && (!titleInput.value || titleInput.value.trim() === '')) {
-                    errors.push('标题未填写');
-                }
+                var titleInput = document.querySelector('textarea.title-input__inner');
+                if (titleInput && !(titleInput.value || '').trim()) errors.push('标题未填写');
+                var editor = document.querySelector('div.tiptap.ProseMirror[contenteditable="true"]');
+                if (editor && !(editor.innerText || '').trim()) errors.push('正文未填写');
                 return errors;
             }""")
             return errors or []
@@ -801,19 +606,17 @@ class BilibiliArticleUploader:
     def _check_submit_errors(self):
         """检测提交后的页面错误提示"""
         try:
-            info = self.page.evaluate("""() => {
+            info = self.frame.evaluate("""() => {
                 var errors = [];
                 var errorSelectors = [
                     '[class*="toast-error"]',
-                    '[class*="bcc-toast-error"]',
-                    '.bcc-message-error',
                     '[class*="message-error"]',
                     '[class*="error-text"]',
                     '[class*="form-error"]',
                     '[class*="tips-error"]',
                     '[class*="tips--error"]',
                     '[class*="error-tips"]',
-                    '.bcc-tips--error',
+                    '.vui_tips--error',
                 ];
                 for (var sel of errorSelectors) {
                     var els = document.querySelectorAll(sel);
@@ -916,7 +719,7 @@ class BilibiliArticleUploader:
         """递归查找 JSON 中的 cvid / id 字段（专栏文章 ID）"""
         if isinstance(obj, dict):
             # 优先匹配明确的 cvid / article id 字段
-            for key in ("cvid", "article_id", "articleId"):
+            for key in ("cvid", "article_id", "articleId", "dyn_rid"):
                 val = obj.get(key)
                 if val is not None:
                     return str(val)
@@ -1000,8 +803,8 @@ def main(argv=None):
     parser.add_argument("--work-dir", default="./bili_work", help="工作目录")
     parser.add_argument("--panq-file", required=True, help="盘前纪要 txt 文件路径")
     parser.add_argument("--cookies-path", required=True, help="B 站 Cookie JSON 文件路径")
-    parser.add_argument("--category-id", default=config.ARTICLE_CATEGORY_ID, help="文章分类 ID")
-    parser.add_argument("--tags", default=config.ARTICLE_TAGS, help="标签，逗号分隔")
+    parser.add_argument("--category-id", default=config.ARTICLE_CATEGORY_ID, help="文章分类 ID（新版已弃用）")
+    parser.add_argument("--tags", default=config.ARTICLE_TAGS, help="标签，逗号分隔（新版已弃用）")
     parser.add_argument("--ai-declaration", default=str(config.ARTICLE_AI_DECLARATION).lower(), help="是否声明含AI生成内容")
     parser.add_argument("--headed", action="store_true", help="使用有头浏览器（调试用）")
     args = parser.parse_args(argv)

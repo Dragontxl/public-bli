@@ -8,8 +8,9 @@
 2. **从 Cloudflare R2 下载** `analyze_panq` 上传的盘前纪要 txt（`pqian/*_analyz_panq.txt`，默认取最新）
 3. **从 R2 下载 B站 Cookie**（`bili_cookies/cookies.json`，由本地扫码登录脚本导出并上传）
 4. **Playwright 无头浏览器**打开专栏投稿页，注入 Cookie
-5. **自动填写**标题（取 txt 首行）、正文（富文本 HTML）、分类、标签、AI 创作声明
-6. **点击发布**，从投稿接口响应获取文章 cvid，输出链接
+5. **自动填写**标题（取 txt 首行）、正文（富文本 HTML）、AI 创作声明
+   - 新版编辑器为 TipTap/ProseMirror（位于 `read-editor` iframe 内），已移除「分类」「标签」字段
+6. **点击发布**，从投稿接口响应（`/x/dynamic/feed/create/opus` 的 `dyn_rid`）获取文章 cvid，输出链接
 
 ## 目录结构
 
@@ -48,8 +49,8 @@ git push -u origin main
 | `R2_SECRET_ACCESS_KEY` | R2 私密密钥 |
 | `R2_BUCKET_NAME` | 存储桶名（默认 `ashare`） |
 | `BILI_COOKIES_KEY` | B站 Cookie 在 R2 上的 key（默认 `bili_cookies/cookies.json`） |
-| `ARTICLE_CATEGORY_ID` | 文章分类 ID（可选，默认 `23`） |
-| `ARTICLE_TAGS` | 标签，逗号分隔（可选，默认 `盘前纪要,A股,财经`） |
+| `ARTICLE_CATEGORY_ID` | 文章分类 ID（新版编辑器已移除该字段，保留兼容，默认 `23`） |
+| `ARTICLE_TAGS` | 标签，逗号分隔（新版编辑器已移除该字段，保留兼容，默认 `盘前纪要,A股,财经`） |
 | `ARTICLE_AI_DECLARATION` | 是否声明含 AI 生成内容（可选，默认 `true`） |
 
 > R2 凭据与 `analyze_panq` 项目完全一致，可复用同一组 Secrets。
@@ -107,4 +108,6 @@ python -u src/main.py --file-key "pqian/20261120_analyz_panq.txt"
 
 - **Cookie 过期**：B站 Cookie 有有效期，失效后 CI 会报登录态失效，重新运行 `scripts/bili_login.py --upload-r2` 即可。
 - **正文格式**：脚本自动将 txt 转富文本 HTML——章节标题（`一、`/`1.`）转 `<h3>`，列表项（`-`）转带圆点段落，普通行转 `<p>`。
+- **编辑器兼容**：新版专栏编辑器是 TipTap/ProseMirror（`read-editor` iframe 内），正文通过模拟剪贴板粘贴 HTML 写入；「分类」「标签」已移除。
+- **cvid 获取**：发布后从 `/x/dynamic/feed/create/opus` 接口响应的 `dyn_rid` 字段取文章 cvid。
 - **截图**：投稿各步骤自动截图，CI 中作为 artifact 上传，便于排查问题。

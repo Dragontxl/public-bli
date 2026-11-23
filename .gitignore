@@ -20,6 +20,9 @@ env/
 
 # Playwright / 浏览器工作目录
 bilibili_work/
+bili_work/
+bili_work_test/
+bili_work_test2/
 playwright-report/
 test-results/
 
