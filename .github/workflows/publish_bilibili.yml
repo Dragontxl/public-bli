@@ -25,11 +25,12 @@ env:
   R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
   R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
   R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-  R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-  BILI_COOKIES_KEY: ${{ secrets.BILI_COOKIES_KEY }}
-  ARTICLE_CATEGORY_ID: ${{ secrets.ARTICLE_CATEGORY_ID }}
-  ARTICLE_TAGS: ${{ secrets.ARTICLE_TAGS }}
-  ARTICLE_AI_DECLARATION: ${{ secrets.ARTICLE_AI_DECLARATION }}
+  R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME || 'ashare' }}
+  # 兜底默认值：未设置 Secret 时使用，避免覆盖 src/config.py 中的默认值
+  BILI_COOKIES_KEY: ${{ secrets.BILI_COOKIES_KEY || 'bili_cookies/cookies.json' }}
+  ARTICLE_CATEGORY_ID: ${{ secrets.ARTICLE_CATEGORY_ID || '23' }}
+  ARTICLE_TAGS: ${{ secrets.ARTICLE_TAGS || '盘前纪要,A股,财经' }}
+  ARTICLE_AI_DECLARATION: ${{ secrets.ARTICLE_AI_DECLARATION || 'true' }}
 
 jobs:
   publish:

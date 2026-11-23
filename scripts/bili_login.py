@@ -260,6 +260,13 @@ def main() -> int:
             print(f"⚠️ 本地 Cookie 可能不完整（SESSDATA={sessdata}, bili_jct={bili_jct}），建议重新登录")
         return 0
 
+    # --upload-r2 且本地已有 Cookie：直接上传，不重新扫码
+    if args.upload_r2 and os.path.exists(args.output):
+        print(f"📥 本地已存在 Cookie 文件: {args.output}，直接上传到 R2（跳过扫码）")
+        upload_cookies_to_r2(args.output)
+        print("\n🎉 完成！Cookie 已上传到 R2，GitHub Actions 可直接使用。")
+        return 0
+
     # 扫码 + 导出 Cookie
     cookies = run_browser_login(args.timeout)
 
