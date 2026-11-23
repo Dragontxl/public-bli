@@ -29,14 +29,15 @@ def main():
 
     try:
         # 1. 下载盘前纪要 txt
+        #    默认等待「今天」的盘前纪要：若尚未上传 R2，则每分钟检测一次，
+        #    最多等待 PANQ_WAIT_TIMEOUT（默认 30 分钟），超时终止。
         if args.file_key:
             panq_key = args.file_key
             panq_path = work_dir / "panq.txt"
             r2_client.download_file(panq_key, str(panq_path))
         else:
-            print("📥 下载最新盘前纪要...")
             panq_path = work_dir / "panq.txt"
-            panq_key = r2_client.download_latest_panq(str(panq_path))
+            panq_key = r2_client.wait_for_panq_file(str(panq_path))
         print(f"  📄 纪要文件: {panq_key}")
 
         # 2. 下载 B 站 Cookie

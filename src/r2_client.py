@@ -3,9 +3,13 @@
 从 analyze_panq 上传的产物桶中下载盘前纪要 txt 与 B 站 Cookie。
 """
 import os
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 import config
 
@@ -47,6 +51,29 @@ def list_panq_files() -> list:
     return keys
 
 
+def get_today_panq_key() -> str:
+    """返回今天（北京时间）的盘前纪要 R2 key。
+
+    形如 `pqian/<YYYYMMDD>_analyz_panq.txt`。
+    """
+    tz = ZoneInfo("Asia/Shanghai")
+    today = datetime.now(tz).strftime("%Y%m%d")
+    return f"{config.PQIAN_PREFIX}{today}{config.PANQ_FILENAME_PATTERN}"
+
+
+def file_exists(key: str) -> bool:
+    """判断 R2 上是否存在指定 key。"""
+    client = get_client()
+    try:
+        client.head_object(Bucket=config.R2_BUCKET_NAME, Key=key)
+        return True
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise
+
+
 def download_latest_panq(local_path: str) -> str:
     """下载最新的盘前纪要 txt，返回其 R2 key。无文件时抛异常。"""
     keys = list_panq_files()
@@ -55,3 +82,48 @@ def download_latest_panq(local_path: str) -> str:
     latest = keys[-1]
     download_file(latest, local_path)
     return latest
+
+
+def wait_for_panq_file(
+    local_path: str,
+    key: str | None = None,
+    timeout: int | None = None,
+    interval: int | None = None,
+) -> str:
+    """等待盘前纪要出现后下载，返回其 R2 key。
+
+    默认目标为「今天」的盘前纪要（`pqian/<YYYYMMDD>_analyz_panq.txt`）；
+    若尚未上传，则每 `interval` 秒检测一次，直到出现或超过 `timeout` 秒后抛出异常。
+
+    参数：
+        key:      目标 R2 key；为空则用今天日期的 key。
+        timeout:  最长等待秒数（默认 config.PANQ_WAIT_TIMEOUT）。
+        interval: 轮询间隔秒数（默认 config.PANQ_POLL_INTERVAL）。
+    """
+    timeout = timeout if timeout is not None else config.PANQ_WAIT_TIMEOUT
+    interval = interval if interval is not None else config.PANQ_POLL_INTERVAL
+    key = key or get_today_panq_key()
+
+    print(f"📥 目标盘前纪要: {key}")
+    start = time.time()
+    attempt = 0
+    while True:
+        attempt += 1
+        if file_exists(key):
+            elapsed = time.time() - start
+            if attempt > 1:
+                print(f"  ✅ 第 {attempt} 次检测发现目标文档（已等待 {int(elapsed)}s）: {key}")
+            download_file(key, local_path)
+            return key
+
+        elapsed = time.time() - start
+        remaining = timeout - elapsed
+        if remaining <= 0:
+            raise RuntimeError(
+                f"等待盘前纪要超时：{timeout}s 内未检测到 {key}，终止运行"
+            )
+        if attempt == 1:
+            print(f"  ⏳ 尚未检测到 {key}，每 {interval}s 检测一次，最长等待 {timeout}s ...")
+        else:
+            print(f"  ⏳ 第 {attempt} 次检测仍无 {key}（已等待 {int(elapsed)}s，剩余 {int(remaining)}s）")
+        time.sleep(min(interval, remaining))

@@ -31,11 +31,15 @@ env:
   ARTICLE_CATEGORY_ID: ${{ secrets.ARTICLE_CATEGORY_ID || '23' }}
   ARTICLE_TAGS: ${{ secrets.ARTICLE_TAGS || '盘前纪要,A股,财经' }}
   ARTICLE_AI_DECLARATION: ${{ secrets.ARTICLE_AI_DECLARATION || 'true' }}
+  # 等待当天盘前纪要上传 R2 的时长（秒，默认 1800=30 分钟）与轮询间隔（秒，默认 60）
+  PANQ_WAIT_TIMEOUT: ${{ secrets.PANQ_WAIT_TIMEOUT || '1800' }}
+  PANQ_POLL_INTERVAL: ${{ secrets.PANQ_POLL_INTERVAL || '60' }}
 
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 30 分钟等待盘前纪要 + 发布流程，留足余量
+    timeout-minutes: 45
     steps:
       - name: 检出代码
         uses: actions/checkout@v4

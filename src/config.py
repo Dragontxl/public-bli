@@ -17,6 +17,10 @@ R2_ENDPOINT_URL = f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
 PQIAN_PREFIX = "pqian/"
 # 文件名匹配模式：{YYYYMMDD}_analyz_panq.txt
 PANQ_FILENAME_PATTERN = "_analyz_panq.txt"
+# 等待当天盘前纪要上传 R2 的最长时间（秒）；默认 30 分钟，之后终止
+PANQ_WAIT_TIMEOUT = int(_env("PANQ_WAIT_TIMEOUT", "1800"))
+# 轮询检测间隔（秒）；默认 1 分钟
+PANQ_POLL_INTERVAL = int(_env("PANQ_POLL_INTERVAL", "60"))
 
 # B 站 Cookie 在 R2 上的 key（与 pexel-remotion 项目一致，可复用）
 BILI_COOKIES_KEY = _env("BILI_COOKIES_KEY", "bili_cookies/cookies.json")

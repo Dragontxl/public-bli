@@ -49,6 +49,8 @@ git push -u origin main
 | `R2_SECRET_ACCESS_KEY` | R2 私密密钥 |
 | `R2_BUCKET_NAME` | 存储桶名（默认 `ashare`） |
 | `BILI_COOKIES_KEY` | B站 Cookie 在 R2 上的 key（默认 `bili_cookies/cookies.json`） |
+| `PANQ_WAIT_TIMEOUT` | 等待当天盘前纪要上传 R2 的最长秒数（可选，默认 `1800`=30 分钟，超时终止） |
+| `PANQ_POLL_INTERVAL` | 轮询检测间隔秒数（可选，默认 `60`=每分钟） |
 | `ARTICLE_CATEGORY_ID` | 文章分类 ID（新版编辑器已移除该字段，保留兼容，默认 `23`） |
 | `ARTICLE_TAGS` | 标签，逗号分隔（新版编辑器已移除该字段，保留兼容，默认 `盘前纪要,A股,财经`） |
 | `ARTICLE_AI_DECLARATION` | 是否声明含 AI 生成内容（可选，默认 `true`） |
@@ -84,7 +86,8 @@ python scripts/bili_login.py --check
 ### 4. 运行
 
 - **定时**：已配置北京时间周一至周五 09:00 自动运行（在盘前纪要生成上传 R2 之后）。
-- **手动**：Actions 页面 → "盘前纪要发布到B站专栏" → Run workflow，可指定 `file_key`（指定 R2 txt key，留空取最新）或 `headed`（有头调试）。
+- **等待盘前纪要**：若触发时 R2 上还没有当天（`pqian/YYYYMMDD_analyz_panq.txt`）的盘前纪要，则每 60 秒检测一次，最长等待 30 分钟；仍检测不到则终止运行（可经 `PANQ_WAIT_TIMEOUT`/`PANQ_POLL_INTERVAL` 调整）。
+- **手动**：Actions 页面 → "盘前纪要发布到B站专栏" → Run workflow，可指定 `file_key`（指定 R2 txt key，留空则等待当天盘前纪要）或 `headed`（有头调试）。
 
 ## 本地运行
 
